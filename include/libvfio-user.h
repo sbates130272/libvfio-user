@@ -37,6 +37,11 @@
  * This is not currently a stable API or ABI, and may change at any time.
  * Library calls are not guaranteed thread-safe: multi-threaded consumers need
  * to protect calls with their own exclusion methods.
+ *
+ * The exceptions are the DMA lookup and sg functions, which expect the device
+ * to quiesce around changes to DMA regions, and message-based vfu_sgl_read()
+ * and vfu_sgl_write() when vfu_has_twin_socket() is true: see their
+ * documentation.
  */
 
 #ifndef LIB_VFIO_USER_H
@@ -745,13 +750,17 @@ vfu_sgl_put(vfu_ctx_t *vfu_ctx, dma_sg_t *sgl, struct iovec *iov, size_t cnt);
  *
  * Note that currently, only one @sg entry is supported (@sg_cnt must be 1).
  *
+ * See vfu_has_twin_socket() for calling this from a thread other than the one
+ * calling vfu_run_ctx().
+ *
  * @vfu_ctx: the libvfio-user context
  * @sg: array of scatter/gather entries
  * @sg_cnt: number of scatter/gather entries
  * @data: data buffer to read
  * @flags: VFU_SGL_* flags
  *
- * @returns 0 on success, -1 on failure. Sets errno.
+ * @returns 0 on success, -1 on failure. Sets errno. ENOTCONN means the
+ * connection to the client was lost.
  */
 int
 vfu_sgl_read(vfu_ctx_t *vfu_ctx, dma_sg_t *sg, size_t sg_cnt,
@@ -772,17 +781,52 @@ vfu_sgl_read(vfu_ctx_t *vfu_ctx, dma_sg_t *sg, size_t sg_cnt,
  * if the access is performed directly against a file descriptor. For access
  * via IPC, the client is expected to track which pages have been written.
  *
+ * See vfu_has_twin_socket() for calling this from a thread other than the one
+ * calling vfu_run_ctx().
+ *
  * @vfu_ctx: the libvfio-user context
  * @sg: array of scatter/gather entries
  * @sg_cnt: number of scatter/gather entries
  * @data: data buffer to write
  * @flags: VFU_SGL_* flags
  *
- * @returns 0 on success, -1 on failure. Sets errno.
+ * @returns 0 on success, -1 on failure. Sets errno. ENOTCONN means the
+ * connection to the client was lost.
  */
 int
 vfu_sgl_write(vfu_ctx_t *vfu_ctx, dma_sg_t *sg, size_t sg_cnt,
               void *data, int flags);
+
+/**
+ * Whether the client negotiated twin-socket mode, in which the server's DMA
+ * commands and the client's replies to them use a socket that nothing else
+ * reads or writes.
+ *
+ * Only then may vfu_sgl_read() and vfu_sgl_write() be called with flags 0,
+ * for a region the client did not share a file descriptor for, from a thread
+ * other than the one calling vfu_run_ctx(), at the same time as it runs:
+ *
+ *  - Calls from several threads are serialised by the library.
+ *  - The @sg must come from vfu_addr_to_sgl(), called while a DMA map or unmap
+ *    cannot be processed, either by quiescing the device or by excluding
+ *    vfu_run_ctx(). Once the @sg exists, an unmap does not affect the call:
+ *    VFU_SGL_DIRECT_ACCESS is excluded, as it dereferences the region.
+ *  - The call does not reset the context when the connection is lost. It
+ *    returns -1 with errno set to ENOTCONN, and the thread calling
+ *    vfu_run_ctx() sees the connection lost and does the reset. The
+ *    connection and the twin socket stay valid for the call until then.
+ *
+ * Without twin-socket mode these functions share the socket with client
+ * commands and must only be called from the thread running vfu_run_ctx(), not
+ * while a client command is pending.
+ *
+ * @vfu_ctx: the libvfio-user context
+ *
+ * @returns true if twin-socket mode is in effect for the current connection,
+ * or until the next one is attached.
+ */
+bool
+vfu_has_twin_socket(vfu_ctx_t *vfu_ctx);
 
 /*
  * Supported PCI regions.

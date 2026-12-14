@@ -38,6 +38,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -46,7 +47,22 @@
 typedef struct {
     int listen_fd;
     int conn_fd;
+
+    /*
+     * The twin socket, or -1.  send_msg() may run on a thread other than the
+     * one that attaches and detaches, so this is only accessed atomically, and
+     * detach shuts the socket down but leaves it open until the next attach or
+     * fini: a thread still using it fails with an error, whereas a closed
+     * descriptor number could be reused by another connection.
+     */
     int client_cmd_socket_fd;
+
+    /*
+     * Serialises send_msg() on the twin socket, so that concurrent callers
+     * don't interleave their messages or read each other's replies.  Only
+     * send_msg() takes it, so it never delays handling client commands.
+     */
+    pthread_mutex_t cmd_lock;
 } tran_sock_t;
 
 int
@@ -382,6 +398,7 @@ tran_sock_init(vfu_ctx_t *vfu_ctx)
     ts->listen_fd = -1;
     ts->conn_fd = -1;
     ts->client_cmd_socket_fd = -1;
+    pthread_mutex_init(&ts->cmd_lock, NULL);
 
     if ((ts->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1) {
         ret = errno;
@@ -423,6 +440,7 @@ out:
     if (ret != 0) {
         if (ts != NULL) {
             close_safely(&ts->listen_fd);
+            pthread_mutex_destroy(&ts->cmd_lock);
         }
         free(ts);
         return ERROR_INT(ret);
@@ -448,6 +466,7 @@ static int
 tran_sock_attach(vfu_ctx_t *vfu_ctx)
 {
     tran_sock_t *ts;
+    int cmd_fd = -1;
     int ret;
 
     assert(vfu_ctx != NULL);
@@ -466,11 +485,22 @@ tran_sock_attach(vfu_ctx_t *vfu_ctx)
         return -1;
     }
 
-    ret = tran_negotiate(vfu_ctx, &ts->client_cmd_socket_fd);
+    ret = tran_negotiate(vfu_ctx, &cmd_fd);
     if (ret < 0) {
         close_safely(&ts->conn_fd);
         return -1;
     }
+
+    /*
+     * Replace the previous connection's twin socket, which detach left open.
+     * That socket was shut down, so a send_msg() still using it fails at once
+     * and releases cmd_lock.
+     */
+    pthread_mutex_lock(&ts->cmd_lock);
+    cmd_fd = __atomic_exchange_n(&ts->client_cmd_socket_fd, cmd_fd,
+                                 __ATOMIC_ACQ_REL);
+    close_safely(&cmd_fd);
+    pthread_mutex_unlock(&ts->cmd_lock);
 
     return 0;
 }
@@ -632,27 +662,55 @@ tran_sock_send_msg(vfu_ctx_t *vfu_ctx, uint16_t msg_id,
               void *recv_data, size_t recv_len)
 {
     tran_sock_t *ts;
+    int saved_errno;
     int fd;
+    int ret;
 
     assert(vfu_ctx != NULL);
     assert(vfu_ctx->tran_data != NULL);
 
     ts = vfu_ctx->tran_data;
 
+    /*
+     * attach replaces and closes the twin socket under cmd_lock, so the
+     * descriptor is valid for as long as it is held.
+     */
+    pthread_mutex_lock(&ts->cmd_lock);
     fd = ts->client_cmd_socket_fd;
     if (fd == -1) {
+        pthread_mutex_unlock(&ts->cmd_lock);
         maybe_print_cmd_collision_warning(vfu_ctx);
-        fd = ts->conn_fd;
+        return tran_sock_msg(ts->conn_fd, msg_id, cmd, send_data, send_len,
+                             hdr, recv_data, recv_len);
     }
 
-    return tran_sock_msg(fd, msg_id, cmd, send_data, send_len, hdr, recv_data,
-                         recv_len);
+    ret = tran_sock_msg(fd, msg_id, cmd, send_data, send_len, hdr, recv_data,
+                        recv_len);
+    saved_errno = errno;
+    pthread_mutex_unlock(&ts->cmd_lock);
+    errno = saved_errno;
+
+    return ret;
+}
+
+static bool
+tran_sock_has_cmd_channel(vfu_ctx_t *vfu_ctx)
+{
+    tran_sock_t *ts;
+
+    assert(vfu_ctx != NULL);
+    assert(vfu_ctx->tran_data != NULL);
+
+    ts = vfu_ctx->tran_data;
+
+    return __atomic_load_n(&ts->client_cmd_socket_fd, __ATOMIC_ACQUIRE) != -1;
 }
 
 static void
 tran_sock_detach(vfu_ctx_t *vfu_ctx)
 {
     tran_sock_t *ts;
+    int cmd_fd;
 
     assert(vfu_ctx != NULL);
 
@@ -660,7 +718,15 @@ tran_sock_detach(vfu_ctx_t *vfu_ctx)
 
     if (ts != NULL) {
         close_safely(&ts->conn_fd);
-        close_safely(&ts->client_cmd_socket_fd);
+
+        /*
+         * A thread may be inside send_msg() on the twin socket: shut it down
+         * so that thread fails promptly, but don't close it, see tran_sock_t.
+         */
+        cmd_fd = __atomic_load_n(&ts->client_cmd_socket_fd, __ATOMIC_ACQUIRE);
+        if (cmd_fd != -1) {
+            (void) shutdown(cmd_fd, SHUT_RDWR);
+        }
     }
 }
 
@@ -676,6 +742,8 @@ tran_sock_fini(vfu_ctx_t *vfu_ctx)
     if (ts != NULL) {
         (void) unlink(vfu_ctx->uuid);
         close_safely(&ts->listen_fd);
+        close_safely(&ts->client_cmd_socket_fd);
+        pthread_mutex_destroy(&ts->cmd_lock);
     }
 
     free(vfu_ctx->tran_data);
@@ -691,6 +759,7 @@ struct transport_ops tran_sock_ops = {
     .reply = tran_sock_reply,
     .recv_msg = tran_sock_recv_msg,
     .send_msg = tran_sock_send_msg,
+    .has_cmd_channel = tran_sock_has_cmd_channel,
     .detach = tran_sock_detach,
     .fini = tran_sock_fini
 };

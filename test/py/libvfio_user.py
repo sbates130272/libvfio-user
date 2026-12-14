@@ -735,6 +735,8 @@ lib.vfu_sgl_read.argtypes = (c.c_void_p, c.POINTER(dma_sg_t), c.c_size_t,
                              c.c_void_p, c.c_int)
 lib.vfu_sgl_write.argtypes = (c.c_void_p, c.POINTER(dma_sg_t), c.c_size_t,
                               c.c_void_p, c.c_int)
+lib.vfu_has_twin_socket.argtypes = (c.c_void_p,)
+lib.vfu_has_twin_socket.restype = c.c_bool
 
 lib.vfu_create_ioeventfd.argtypes = (c.c_void_p, c.c_uint32, c.c_int,
                                      c.c_size_t, c.c_uint32, c.c_uint32,
@@ -1382,6 +1384,10 @@ def vfu_sgl_write(ctx, sg, cnt=1, data=bytearray(), flags=0):
     assert len(data) == sum([sge.length for sge in sg])
     buf = (c.c_byte * len(data)).from_buffer(data)
     return lib.vfu_sgl_write(ctx, sg, cnt, buf, flags)
+
+
+def vfu_has_twin_socket(ctx):
+    return lib.vfu_has_twin_socket(ctx)
 
 
 def vfu_create_ioeventfd(ctx, region_idx, fd, gpa_offset, size, flags,

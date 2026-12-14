@@ -2419,6 +2419,7 @@ vfu_dma_transfer(vfu_ctx_t *vfu_ctx, enum vfio_user_command cmd,
     struct vfio_user_dma_region_access *dma_reply;
     struct vfio_user_dma_region_access *dma_req;
     struct vfio_user_dma_region_access dma;
+    /* Shared by all contexts, and by threads: allocate ids atomically. */
     static int msg_id = 1;
     size_t remaining;
     size_t count;
@@ -2504,21 +2505,36 @@ vfu_dma_transfer(vfu_ctx_t *vfu_ctx, enum vfio_user_command cmd,
         if (cmd == VFIO_USER_DMA_WRITE) {
             memcpy(rbuf + sizeof(*dma_req), data + count, dma_req->count);
 
-            ret = vfu_ctx->tran->send_msg(vfu_ctx, msg_id++,
+            ret = vfu_ctx->tran->send_msg(vfu_ctx,
+                                          __atomic_fetch_add(&msg_id, 1,
+                                                             __ATOMIC_RELAXED),
                                           VFIO_USER_DMA_WRITE, rbuf,
                                           dma_req->count + sizeof(*dma_req), NULL,
                                           dma_reply, sizeof(*dma_reply));
         } else {
-            ret = vfu_ctx->tran->send_msg(vfu_ctx, msg_id++, VFIO_USER_DMA_READ,
+            ret = vfu_ctx->tran->send_msg(vfu_ctx,
+                                          __atomic_fetch_add(&msg_id, 1,
+                                                             __ATOMIC_RELAXED),
+                                          VFIO_USER_DMA_READ,
                                           dma_req, sizeof(*dma_req), NULL, rbuf,
                                           dma_req->count + sizeof(*dma_reply));
         }
 
         if (ret < 0) {
             ret = errno;
-            if (ret == ENOMSG || ret == ECONNRESET) {
-                if (vfu_reset_ctx(vfu_ctx, ret) < 0) {
-                    vfu_log(vfu_ctx, LOG_WARNING, "failed to reset context: %m");
+            if (ret == ENOMSG || ret == ECONNRESET || ret == EPIPE) {
+                /*
+                 * With a separate server->client channel this can be called
+                 * from a thread other than the one running vfu_run_ctx().
+                 * Resetting the context from here would race with that thread,
+                 * which finds the connection lost itself and resets it, so
+                 * leave it to that thread.
+                 */
+                if (!vfu_has_twin_socket(vfu_ctx)) {
+                    if (vfu_reset_ctx(vfu_ctx, ret) < 0) {
+                        vfu_log(vfu_ctx, LOG_WARNING,
+                                "failed to reset context: %m");
+                    }
                 }
                 ret = ENOTCONN;
             }
@@ -2551,11 +2567,25 @@ vfu_dma_transfer(vfu_ctx_t *vfu_ctx, enum vfio_user_command cmd,
     return 0;
 }
 
+EXPORT bool
+vfu_has_twin_socket(vfu_ctx_t *vfu_ctx)
+{
+    assert(vfu_ctx != NULL);
+
+    return vfu_ctx->tran->has_cmd_channel != NULL &&
+           vfu_ctx->tran->has_cmd_channel(vfu_ctx);
+}
+
 EXPORT int
 vfu_sgl_read(vfu_ctx_t *vfu_ctx, dma_sg_t *sgl, size_t sg_cnt,
              void *data, int flags)
 {
-    assert(vfu_ctx->pending.state == VFU_CTX_PENDING_NONE);
+    /*
+     * A pending client command ties up the socket that the DMA message would
+     * share, but not a twin socket.
+     */
+    assert(vfu_has_twin_socket(vfu_ctx) ||
+           vfu_ctx->pending.state == VFU_CTX_PENDING_NONE);
 
     if (flags & ~VFU_SGL_DIRECT_ACCESS) {
         return ERROR_INT(EINVAL);
@@ -2573,7 +2603,8 @@ EXPORT int
 vfu_sgl_write(vfu_ctx_t *vfu_ctx, dma_sg_t *sgl, size_t sg_cnt,
               void *data, int flags)
 {
-    assert(vfu_ctx->pending.state == VFU_CTX_PENDING_NONE);
+    assert(vfu_has_twin_socket(vfu_ctx) ||
+           vfu_ctx->pending.state == VFU_CTX_PENDING_NONE);
 
     if (flags & ~VFU_SGL_DIRECT_ACCESS) {
         return ERROR_INT(EINVAL);

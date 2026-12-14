@@ -14,6 +14,17 @@ definition](https://www.qemu.org/docs/master/interop/vfio-user.html).
 The API is not thread safe, but individual `vfu_ctx_t` handles can be
 used separately by each thread: that is, there is no global library state.
 
+One exception is message-based DMA, `vfu_sgl_read()` and `vfu_sgl_write()`
+without `VFU_SGL_DIRECT_ACCESS`. When the client negotiated twin-socket mode
+(`vfu_has_twin_socket()`), the DMA commands and their replies use a socket that
+nothing else reads or writes, and these calls may be made from a thread other
+than the one calling `vfu_run_ctx()`, at the same time. A server can then keep
+answering client commands while a DMA transfer waits for the client. Calls from
+several threads are serialised by the library. Get the `dma_sg_t` from
+`vfu_addr_to_sgl()` while no DMA map or unmap can be processed, as for any use
+of the DMA lookup functions. If the connection is lost, the transfer fails with
+`ENOTCONN` and the thread calling `vfu_run_ctx()` resets the context.
+
 See [Accessing memory with libvfio-user](memory-mapping.md) for more details on
 how to manage memory.
 

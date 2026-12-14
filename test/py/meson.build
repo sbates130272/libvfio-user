@@ -35,6 +35,7 @@ python_tests = [
     'test_device_set_irqs.py',
     'test_dirty_pages.py',
     'test_dma_map.py',
+    'test_dma_threads.py',
     'test_dma_unmap.py',
     'test_irq_trigger.py',
     'test_migration.py',

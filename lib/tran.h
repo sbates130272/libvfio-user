@@ -58,6 +58,13 @@ struct transport_ops {
                     struct vfio_user_header *hdr,
                     void *recv_data, size_t recv_len);
 
+    /*
+     * Whether send_msg() uses a separate channel, which nothing else reads
+     * or writes, instead of the one that carries client->server commands.
+     * Optional: a transport without one is treated as not having it.
+     */
+    bool (*has_cmd_channel)(vfu_ctx_t *vfu_ctx);
+
     void (*detach)(vfu_ctx_t *vfu_ctx);
     void (*fini)(vfu_ctx_t *vfu_ctx);
 };
